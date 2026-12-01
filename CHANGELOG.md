@@ -2,6 +2,11 @@
 
 Each version's section becomes its release notes and what 3Devil shows after updating. Write for the people using the app, and add a section before tagging a release.
 
+## 0.1.17
+
+- **OrcaSlicer prints on Prusa printers:** 3Devil now tracks the parts actually on the plate, read from the print's file, instead of guessing from its name. OrcaSlicer names a print after the first model you loaded, so the name often pointed at the wrong part, or at one you'd already printed. A plate you dragged into Orca is matched to its job, and parts you left off the plate go back to the queue.
+- **A short wait for new prints:** a new print on a Prusa printer shows as tracked after about half a minute, once its plate has been read. If the plate can't be read, 3Devil goes by the name as before.
+
 ## 0.1.16
 
 - **Windows on Intel and AMD PCs:** the installer for ARM laptops no longer installs on other PCs, where it left a copy of 3Devil that Windows wouldn't start (*This app can't run on your PC*). It now says which installer to download instead. If you're seeing that message, install `3Devil_0.1.16_x64-setup.exe`; your projects and settings stay as they are.
