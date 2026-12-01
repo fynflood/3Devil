@@ -224,10 +224,43 @@ export function printingCounts(project: Project, running: Map<string, JobItem[]>
 }
 
 /**
- * Finds the part a running print most likely corresponds to, by comparing
- * the printer's job name with part names and queued job names.
+ * Finds what a print is making from the objects on its plate, once its file
+ * has been read: the waiting job holding most of them, else the project that
+ * has most of them, and of projects with the same names, the one still
+ * needing most of them. A print's name can't be trusted for this, as
+ * OrcaSlicer names it after the first model loaded, whatever is on the plate now.
+ */
+function matchPlate(projects: Project[], objects: string[]): PrintMatch | null {
+  const keys = [...new Set(objects.map(norm))];
+  const onPlate = (p: Part) => !p.missing && keys.includes(norm(p.name));
+  // The first object on the plate that's in the list, for naming the print.
+  const first = (parts: Part[]) => [...parts].sort((a, b) => keys.indexOf(norm(a.name)) - keys.indexOf(norm(b.name)))[0];
+  let job: { match: PrintMatch; score: number } | null = null;
+  let project: { match: PrintMatch; score: number; needed: number } | null = null;
+  for (const p of [...projects].sort((a, b) => b.updatedAt - a.updatedAt)) {
+    for (const j of p.jobs) {
+      if (j.status !== "queued" || j.printer) continue;
+      const parts = j.items.flatMap((it) => p.parts.find((x) => x.id === it.partId && onPlate(x)) ?? []);
+      if (parts.length > (job?.score ?? 0)) job = { match: { project: p, part: first(parts), job: j }, score: parts.length };
+    }
+    const hidden = new Set(p.hiddenGroups);
+    const parts = p.parts.filter((x) => onPlate(x) && !hidden.has(x.group));
+    const score = new Set(parts.map((x) => norm(x.name))).size;
+    const needed = new Set(parts.filter((x) => x.printed < x.required).map((x) => norm(x.name))).size;
+    const better = !project || score > project.score || (score === project.score && needed > project.needed);
+    if (score && better) project = { match: { project: p, part: first(parts) }, score, needed };
+  }
+  return job?.match ?? project?.match ?? null;
+}
+
+/**
+ * Finds the part a running print most likely corresponds to: from the objects
+ * on its plate when they're known, else by comparing the printer's job name
+ * with part names and queued job names.
  */
 export function matchPrint(projects: Project[], report: PrinterReport): PrintMatch | null {
+  const byPlate = report.plate_objects?.length ? matchPlate(projects, report.plate_objects) : null;
+  if (byPlate) return byPlate;
   const matches = printNameTest(report.subtask_name ?? "");
   let fallback: PrintMatch | null = null;
   const byRecent = [...projects].sort((a, b) => b.updatedAt - a.updatedAt);
@@ -363,9 +396,11 @@ export function usePrinters(store: Store, notify: (msg: string, kind?: "info" | 
         const plate = !job.printer!.counted && r.plate_objects ? countPlate(project, job, r.plate_objects) : null;
         if (plate) store.actions.countJob(project.id, job.id, plate);
       }
+      // A print is looked at again once its plate is known, or can't be.
+      const run = `${runKey(r)}${r.plate_objects?.length ? " plate" : r.plate_reading ? " reading" : ""}`;
       const before = prev.current[id];
-      if (before && before.state === r.gcode_state && before.run === runKey(r)) continue;
-      prev.current[id] = { state: r.gcode_state, run: runKey(r) };
+      if (before && before.state === r.gcode_state && before.run === run) continue;
+      prev.current[id] = { state: r.gcode_state, run };
       const printer = printers.find((p) => p.id === id);
       if (printer) onChange(store, notify, printer, projects, before?.state, r);
     }
@@ -405,6 +440,8 @@ function onChange(
   if (ACTIVE_STATES.has(state)) {
     // Already being tracked; its parts are left as they are.
     if (linkedJob(projects, printer.id, r)) return;
+    // The plate says what's printing better than the name, so wait for it.
+    if (r.plate_reading && !r.plate_objects?.length) return;
     const m = matchPrint(projects, r);
     if (!m) return;
     const started = Number(r.gcode_start_time) > 0 ? Number(r.gcode_start_time) * 1000 : Date.now();
@@ -413,8 +450,12 @@ function onChange(
       : printer.kind === "elegoo" ? elegooSlicer(store.state!.settings, r.subtask_name ?? "")
       : (printer.kind ?? "bambu");
     // A print started outside 3Devil may be a rerun of an earlier one, as after
-    // stopping a plate to adjust it: that run says what's on it.
-    const rerun = m.job || !r.subtask_name ? undefined : m.project.jobs.find((j) => j.printer?.subtask === r.subtask_name);
+    // stopping a plate to adjust it: that run says what's on it, unless the
+    // plate itself is known. OrcaSlicer reuses a name for different plates.
+    const rerun =
+      m.job || !r.subtask_name || r.plate_objects?.length
+        ? undefined
+        : m.project.jobs.find((j) => j.printer?.subtask === r.subtask_name);
     const job =
       m.job ??
       (rerun
@@ -435,10 +476,11 @@ function onChange(
     });
     if (m.job) narrow(m.project, m.job, named);
     else count(m.project, job);
+    const others = new Set(r.plate_objects?.map(norm)).size - 1;
     notify(
       rerun
         ? `${printer.name} is printing ${job.name} (${m.project.name}) again — tracking the new run.`
-        : `${printer.name} is printing “${m.part.name}” (${m.project.name}) — tracking it as ${job.name}.`,
+        : `${printer.name} is printing “${m.part.name}”${others > 0 ? ` + ${others} more` : ""} (${m.project.name}) — tracking it as ${job.name}.`,
     );
     return;
   }

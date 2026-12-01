@@ -327,7 +327,7 @@ fn run_key(state: &Value) -> Option<String> {
 }
 
 /// Stops a background task when dropped, so it ends with the connection that started it.
-struct AbortOnDrop(JoinHandle<()>);
+pub(crate) struct AbortOnDrop(pub(crate) JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

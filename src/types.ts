@@ -165,6 +165,8 @@ export interface PrinterReport {
   filament_g?: number;
   /** One name per object on the plate being printed, so copies repeat (Bambu and Prusa, from the print's file). */
   plate_objects?: string[];
+  /** The print's file is still being read for its plate (Prusa). */
+  plate_reading?: boolean;
   /** Speed profile, 1 (silent) to 4 (ludicrous). */
   spd_lvl?: number;
   /** Print speed as a percentage. */

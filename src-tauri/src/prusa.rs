@@ -4,7 +4,7 @@
 //! `/api/v1/status` and reshapes it into the report Bambu printers send, so the
 //! rest of the app tracks both kinds the same way.
 
-use crate::printer::{emit_status, FoundPrinter, Printers};
+use crate::printer::{emit_status, AbortOnDrop, FoundPrinter, Printers};
 use reqwest::{header, Client, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -15,7 +15,16 @@ use tauri::{AppHandle, State};
 const POLL: Duration = Duration::from_secs(3);
 /// A print file's notes for the printer sit well inside this much of its start.
 const HEAD_LIMIT: usize = 256 * 1024;
+/// Plain G-code lists its objects after the thumbnails and start G-code, which
+/// came to 130–220 KB in OrcaSlicer files.
+const PLAIN_HEAD_LIMIT: usize = 1024 * 1024;
+/// PrusaLink sends files at a few KB a second while printing, so reading up to
+/// the plate takes a while, and runs beside the polling.
+const READ_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const NOTES_TRIES: u8 = 3;
+/// Seconds into a print that 3Devil waits for its plate before going by its name,
+/// so a print isn't left untracked if the file can't be read.
+const PLATE_WAIT: i64 = 120;
 
 pub(crate) enum Failure {
     /// Wrong username/password; retrying soon won't help.
@@ -45,9 +54,13 @@ struct Link {
 
 impl Link {
     fn new(host: &str, username: &str, password: &str) -> Result<Self, String> {
+        Self::with_timeout(host, username, password, Duration::from_secs(8))
+    }
+
+    fn with_timeout(host: &str, username: &str, password: &str, timeout: Duration) -> Result<Self, String> {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(8))
+            .timeout(timeout)
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Link {
@@ -58,6 +71,14 @@ impl Link {
             challenge: None,
             api_key: false,
         })
+    }
+
+    /// A second login to the same printer for reading files, which can take
+    /// minutes, without holding up the status polls on this one.
+    fn reader(&self) -> Result<Self, String> {
+        let mut link = Self::with_timeout(&self.host, &self.username, &self.password, READ_TIMEOUT)?;
+        link.api_key = self.api_key;
+        Ok(link)
     }
 
     /// GETs `path`, answering the printer's login challenge as needed.
@@ -191,8 +212,9 @@ struct FileNotes {
     grams: Option<f64>,
 }
 
-/// An object's name without what PrusaSlicer adds to tell copies apart, as in
-/// `Wall.stl (Instance 2)` or `Wall.stl id:0 copy 1`.
+/// An object's name without what slicers add to tell copies apart, as in
+/// `Wall.stl (Instance 2)` or `Wall.stl id:0 copy 1` (PrusaSlicer) or
+/// `Wall.stl_id_0_copy_1` (OrcaSlicer).
 fn object_name(label: &str) -> &str {
     let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if let Some((name, n)) = label.rsplit_once(" (Instance ") {
@@ -200,10 +222,12 @@ fn object_name(label: &str) -> &str {
             return name;
         }
     }
-    if let Some((rest, copy)) = label.rsplit_once(" copy ") {
-        if let Some((name, id)) = rest.rsplit_once(" id:") {
-            if number(copy) && number(id) {
-                return name;
+    for (id_mark, copy_mark) in [(" id:", " copy "), ("_id_", "_copy_")] {
+        if let Some((rest, copy)) = label.rsplit_once(copy_mark) {
+            if let Some((name, id)) = rest.rsplit_once(id_mark) {
+                if number(copy) && number(id) && !name.is_empty() {
+                    return name;
+                }
             }
         }
     }
@@ -276,6 +300,47 @@ fn printer_notes(head: &[u8]) -> Head {
     }
 }
 
+/// What the start of a plain G-code file says is on the plate.
+#[derive(Debug, PartialEq)]
+enum Labels {
+    /// It hasn't got to the list yet.
+    More,
+    /// One name per object on the plate, so copies repeat.
+    Found(Vec<String>),
+    /// The printing starts with no list, so the slicer wasn't asked to label objects.
+    Missing,
+}
+
+/// Reads the objects a plain G-code file labels for the printer, which come
+/// before the first layer as `M486 S<n>` / `M486 A<name>` pairs. OrcaSlicer
+/// names each copy separately, as in `Wall.stl_id_0_copy_1`, so a label read
+/// twice is the same copy.
+fn object_labels(head: &[u8]) -> Labels {
+    // The last line may be cut off mid-name.
+    let Some(end) = head.iter().rposition(|&b| b == b'\n') else { return Labels::More };
+    let mut labels: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(&head[..end]).lines() {
+        let line = line.trim();
+        if let Some(args) = line.strip_prefix("M486") {
+            let args = args.split(';').next().unwrap_or("").trim();
+            let named = args.strip_prefix('A').or_else(|| args.split_once(" A").map(|(_, n)| n));
+            if let Some(name) = named.map(|n| n.trim().trim_matches('"')).filter(|n| !n.is_empty()) {
+                if !labels.iter().any(|l| l == name) {
+                    labels.push(name.to_string());
+                }
+            }
+        } else if !labels.is_empty() {
+            return Labels::Found(labels.iter().map(|l| object_name(l).to_string()).collect());
+        } else {
+            let mark = line.trim_start_matches(';').trim_start().to_ascii_uppercase();
+            if ["LAYER_CHANGE", "CHANGE_LAYER", "LAYER:"].iter().any(|m| mark.starts_with(m)) {
+                return Labels::Missing;
+            }
+        }
+    }
+    Labels::More
+}
+
 /// Reads the notes in a print's file, taking only the start of it from the printer.
 async fn read_notes(link: &mut Link, path: &str) -> Result<Option<FileNotes>, Failure> {
     let mut res = link.get(path).await?;
@@ -284,11 +349,22 @@ async fn read_notes(link: &mut Link, path: &str) -> Result<Option<FileNotes>, Fa
     }
     let mut head = Vec::new();
     loop {
-        match printer_notes(&head) {
-            Head::Notes(text) => return Ok(Some(file_notes(&text))),
-            Head::Missing => return Ok(None),
-            Head::More if head.len() > HEAD_LIMIT => return Ok(None),
-            Head::More => {}
+        if head.len() >= 4 && &head[..4] != b"GCDE" {
+            // Plain G-code. PrusaLink sends the whole file whatever is asked,
+            // so this stops reading as soon as the list is in.
+            match object_labels(&head) {
+                Labels::Found(objects) => return Ok(Some(FileNotes { objects, grams: None })),
+                Labels::Missing => return Ok(None),
+                Labels::More if head.len() > PLAIN_HEAD_LIMIT => return Ok(None),
+                Labels::More => {}
+            }
+        } else {
+            match printer_notes(&head) {
+                Head::Notes(text) => return Ok(Some(file_notes(&text))),
+                Head::Missing => return Ok(None),
+                Head::More if head.len() > HEAD_LIMIT => return Ok(None),
+                Head::More => {}
+            }
         }
         let chunk = res.chunk().await.map_err(|e| Failure::Network(format!("Can't read {path} from the printer: {e}")))?;
         match chunk {
@@ -318,6 +394,28 @@ struct Run {
     objects: Vec<String>,
     /// Where the printer serves the file, and the tries left to read its notes.
     unread: Option<(String, u8)>,
+    /// The file being read in the background; dropping it stops the reading.
+    reading: Option<Reading>,
+}
+
+/// A print file being read for its notes, on a login of its own.
+struct Reading {
+    path: String,
+    tries: u8,
+    done: tokio::sync::oneshot::Receiver<Result<Option<FileNotes>, String>>,
+    _task: AbortOnDrop,
+}
+
+impl Reading {
+    fn start(link: &Link, path: String, tries: u8) -> Result<Self, String> {
+        let mut reader = link.reader()?;
+        let (send, done) = tokio::sync::oneshot::channel();
+        let from = path.clone();
+        let task = tauri::async_runtime::spawn(async move {
+            let _ = send.send(read_notes(&mut reader, &from).await.map_err(Failure::message));
+        });
+        Ok(Reading { path, tries, done, _task: AbortOnDrop(task) })
+    }
 }
 
 /// Bambu `gcode_state` for a PrusaLink printer state.
@@ -359,6 +457,8 @@ fn report(status: &Status, run: Option<&Run>) -> Value {
         }
         if !run.objects.is_empty() {
             r["plate_objects"] = json!(run.objects);
+        } else if (run.reading.is_some() || run.unread.is_some()) && now() - run.started < PLATE_WAIT {
+            r["plate_reading"] = json!(true);
         }
     }
     if let Some(job) = job {
@@ -388,22 +488,36 @@ async fn poll(link: &mut Link, run: &mut Option<Run>) -> Result<Value, Failure> 
             let unread = file.as_ref().and_then(|f| f.refs.download.clone()).map(|path| (path, NOTES_TRIES));
             let name = file.map(|f| f.display_name.unwrap_or(f.name)).unwrap_or_default();
             let started = now() - job.time_printing.unwrap_or(0);
-            *run = Some(Run { id, name, started, filament_g, objects: Vec::new(), unread });
+            *run = Some(Run { id, name, started, filament_g, unread, ..Default::default() });
         }
         // The file says what's on the plate, which its name and the printer don't.
         if let Some(run) = run.as_mut() {
-            if let Some((path, tries)) = run.unread.take() {
-                match read_notes(link, &path).await {
-                    Ok(notes) => {
-                        let notes = notes.unwrap_or_default();
-                        println!("[prusa {}] {}: {} objects, {:?} g of filament", link.host, run.name, notes.objects.len(), notes.grams);
-                        run.filament_g = run.filament_g.or(notes.grams);
-                        run.objects = notes.objects;
+            if let Some(reading) = run.reading.as_mut() {
+                use tokio::sync::oneshot::error::TryRecvError;
+                let result = match reading.done.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Closed) => Some(Err("the reading stopped".into())),
+                };
+                if let Some(result) = result {
+                    let Reading { path, tries, .. } = run.reading.take().unwrap();
+                    match result {
+                        Ok(notes) => {
+                            let notes = notes.unwrap_or_default();
+                            println!("[prusa {}] {}: {} objects, {:?} g of filament", link.host, run.name, notes.objects.len(), notes.grams);
+                            run.filament_g = run.filament_g.or(notes.grams);
+                            run.objects = notes.objects;
+                        }
+                        Err(msg) => {
+                            println!("[prusa {}] can't read the print's file: {msg}", link.host);
+                            run.unread = (tries > 1).then(|| (path, tries - 1));
+                        }
                     }
-                    Err(f) => {
-                        println!("[prusa {}] can't read the print's file: {}", link.host, f.message());
-                        run.unread = (tries > 1).then(|| (path, tries - 1));
-                    }
+                }
+            }
+            if run.reading.is_none() {
+                if let Some((path, tries)) = run.unread.take() {
+                    run.reading = Some(Reading::start(link, path, tries).map_err(Failure::Network)?);
                 }
             }
         }
@@ -574,6 +688,11 @@ mod tests {
         assert_eq!(report(&s, Some(&run))["plate_objects"], json!(["roof_2.stl", "roof_5.stl", "roof_5.stl"]));
         let bare = Run { id: 7, ..Default::default() };
         assert!(report(&s, Some(&bare)).get("plate_objects").is_none());
+        assert!(report(&s, Some(&bare)).get("plate_reading").is_none());
+        let unread = Run { id: 7, started: now(), unread: Some(("/f".into(), 3)), ..Default::default() };
+        assert_eq!(report(&s, Some(&unread))["plate_reading"], true);
+        let late = Run { started: now() - PLATE_WAIT, ..unread };
+        assert!(report(&s, Some(&late)).get("plate_reading").is_none());
     }
 
     #[test]
@@ -583,6 +702,43 @@ mod tests {
         assert_eq!(object_name("Wall.stl id:0 copy 3"), "Wall.stl");
         assert_eq!(object_name("Wall (Instance two)"), "Wall (Instance two)");
         assert_eq!(object_name("my copy 2"), "my copy 2");
+        assert_eq!(object_name("main_vertical_gear.stl_id_1_copy_0"), "main_vertical_gear.stl");
+        assert_eq!(object_name("Wall_A.stl_id_12_copy_3"), "Wall_A.stl");
+        assert_eq!(object_name("Wall_id_two_copy_0"), "Wall_id_two_copy_0");
+        assert_eq!(object_name("_id_1_copy_0"), "_id_1_copy_0");
+    }
+
+    /// The start of an OrcaSlicer 2.5 file for a Core One, cut down: header,
+    /// start G-code, the object list, then the first layer.
+    const ORCA: &str = "; HEADER_BLOCK_START\n; generated by OrcaSlicer 2.5.3 on 2026-11-30 at 22:36:03\n; HEADER_BLOCK_END\n\
+; THUMBNAIL_BLOCK_START\n; thumbnail begin 16x16 92\n; iVBORw0KGgo=\n; thumbnail end\n; THUMBNAIL_BLOCK_END\n\
+M17 ; enable steppers\nG28 ; home all without mesh bed level\n\
+M486 S0\nM486 ABulwark_fl1_floor_1.stl_id_0_copy_0\nM486 S-1\n\
+M486 S1\nM486 Afl1_floor1.stl_id_1_copy_0\nM486 S-1\n\
+M486 S2\nM486 Afl1_floor1.stl_id_1_copy_1\nM486 S-1\n\
+M73 P0 R529\nM201 X10000 Y10000 Z400 E5000\n;LAYER_CHANGE\n;Z:0.2\n; printing object fl1_floor1.stl id:1 copy 0\nM486 S1\n";
+
+    #[test]
+    fn plate_from_plain_gcode() {
+        let file = ORCA.as_bytes();
+        let plate = Labels::Found(vec!["Bulwark_fl1_floor_1.stl".into(), "fl1_floor1.stl".into(), "fl1_floor1.stl".into()]);
+        assert_eq!(object_labels(file), plate);
+        // Read in pieces, as the printer sends it: nothing until the list has ended.
+        let done = ORCA.find("M73 P0").unwrap() + "M73 P0 R529\n".len();
+        for n in 0..done {
+            assert_eq!(object_labels(&file[..n]), Labels::More, "{n} bytes");
+        }
+        assert_eq!(object_labels(&file[..done]), plate);
+        // A label read twice is the same copy; quoted names and other arguments are fine.
+        assert_eq!(
+            object_labels(b"M486 S0 A\"Wall A.stl\"\nM486 AWall A.stl\nM486 A\"Wall A.stl\" ; again\nG1 X1\n"),
+            Labels::Found(vec!["Wall A.stl".into()])
+        );
+        // No list before printing starts: the slicer wasn't labelling objects.
+        assert_eq!(object_labels(b"; generated by OrcaSlicer\nG28\n;LAYER_CHANGE\nM486 S0\n"), Labels::Missing);
+        assert_eq!(object_labels(b";LAYER:0\n"), Labels::Missing);
+        assert_eq!(object_labels(b"G28\nG1 X1\n"), Labels::More);
+        assert_eq!(object_labels(b""), Labels::More);
     }
 
     #[test]
@@ -665,6 +821,55 @@ mod tests {
                     Ok(r) => println!("report: {r}"),
                     Err(f) => panic!("{}", f.message()),
                 }
+                tokio::time::sleep(POLL).await;
+            }
+        });
+    }
+
+    /// Reads the plate from G-code files on disk the way it comes off the
+    /// printer, a few KB at a time: `PLAIN_GCODE=a.gcode:b.gcode cargo test
+    /// plate_from_files -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn plate_from_files() {
+        for path in std::env::var("PLAIN_GCODE").unwrap_or_default().split(':').filter(|p| !p.is_empty()) {
+            let file = std::fs::read(path).unwrap();
+            let mut read = 0;
+            let found = loop {
+                read = (read + 4096).min(file.len());
+                match object_labels(&file[..read]) {
+                    Labels::More if read < file.len() && read <= PLAIN_HEAD_LIMIT => continue,
+                    other => break other,
+                }
+            };
+            println!("{}: {found:?} after {} KB", path.rsplit('/').next().unwrap(), read / 1024);
+            assert!(matches!(found, Labels::Found(_)), "{path}");
+        }
+    }
+
+    /// Reads the plate of whatever the printer is printing, as the app does,
+    /// printing only names: `PRUSALINK_HOST=… PRUSALINK_PASSWORD=…
+    /// [PRUSALINK_USER=…] cargo test prusalink_plate_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn prusalink_plate_live() {
+        let var = |k: &str| std::env::var(k).unwrap_or_default();
+        let (host, user, pw) = (var("PRUSALINK_HOST"), var("PRUSALINK_USER"), var("PRUSALINK_PASSWORD"));
+        tauri::async_runtime::block_on(async {
+            let mut link = Link::new(&host, &user, &pw).unwrap();
+            let mut current = None;
+            let begun = std::time::Instant::now();
+            loop {
+                let r = poll(&mut link, &mut current).await.unwrap_or_else(|f| panic!("{}", f.message()));
+                if let Some(objects) = r.get("plate_objects") {
+                    println!("{} after {:?}: {objects}", r["subtask_name"], begun.elapsed());
+                    break;
+                }
+                let run = current.as_ref().expect("the printer isn't printing anything");
+                if run.reading.is_none() && run.unread.is_none() {
+                    panic!("{}: read, but no objects found after {:?}", run.name, begun.elapsed());
+                }
+                assert!(begun.elapsed() < Duration::from_secs(400), "still reading");
                 tokio::time::sleep(POLL).await;
             }
         });
